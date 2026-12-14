@@ -1,4 +1,9 @@
-import { Button, Popover, PopoverContent, PopoverTrigger } from "@sharkord/ui";
+import {
+  iconButtonVariants,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@sharkord/ui";
 import type { CSSProperties } from "react";
 import { memo, useEffect, useState } from "react";
 import {
@@ -206,15 +211,14 @@ const Player = memo(() => {
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button
-          variant="ghost"
-          size="icon"
+        <button
+          type="button"
+          className={iconButtonVariants({ variant: "ghost", size: "sm" })}
           aria-label="Music player"
-          style={{ position: "relative" }}
         >
-          <NoteIcon size={20} />
+          <NoteIcon />
           {controller.player.streamActive ? <span className="mb-dot" /> : null}
-        </Button>
+        </button>
       </PopoverTrigger>
 
       <PopoverContent align="end" style={panelStyle}>

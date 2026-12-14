@@ -169,7 +169,7 @@ const CSS = `
 
 /* the pulse on the topbar trigger, outside .mb-panel */
 .mb-dot {
-  position: absolute; right: 6px; top: 6px; width: 7px; height: 7px;
+  position: absolute; right: -4px; top: -4px; width: 7px; height: 7px;
   border-radius: 50%; background: ${ACCENT};
   animation: mb-pulse 1.8s ease-in-out infinite;
 }
