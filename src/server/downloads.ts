@@ -239,7 +239,8 @@ const downloadFFmpeg = async (tempDir: string, logger: TDownloadLogger) => {
   logger.log(`Downloading FFmpeg for architecture: ${arch} from URL: ${url}`);
 
   const urlFilename = path.basename(new URL(url).pathname);
-  const extractedName = urlFilename.replace(/\.tar\.gz$/, "");
+  const extractedNameExtension = process.platform == "win32" ? ".exe" : ""
+  const extractedName = urlFilename.replace(/\.tar\.gz$/, extractedNameExtension);
   const archivePath = path.join(tempDir, `ffmpeg_${arch}.tar.gz`);
   const extractPath = path.join(tempDir, "extract");
 
