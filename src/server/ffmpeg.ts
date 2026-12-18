@@ -1,6 +1,6 @@
 import { getFfmpegBinaryPath } from "./paths";
+import { terminateProcess } from "./process";
 import {
-  fetchYouTubeMetadata,
   isYouTubeUrl,
   logYtDlpLine,
   spawnYouTubeAudioPipe,
@@ -28,13 +28,13 @@ type TMusicOptions = {
   volume?: number; // 0-100, default 100
   bitrate?: string;
   proxy?: string;
+  metadataTimeoutSeconds: number;
+  signal: AbortSignal;
   log: (...messages: unknown[]) => void;
   error: (...messages: unknown[]) => void;
   debug: (...messages: unknown[]) => void;
   onEnd?: () => void;
 };
-
-const FORCE_KILL_TIMEOUT_MS = 1500;
 
 const readLines = async (
   stream: ReadableStream<Uint8Array>,
@@ -89,43 +89,10 @@ const logFfmpegLine = (line: string, options: TMusicOptions): void => {
   options.log("[FFmpeg]", line);
 };
 
-const pendingForcedKill = new WeakSet<object>();
-
-const terminateProcess = (
-  process: ReturnType<typeof Bun.spawn> | null,
-): void => {
-  if (!process) return;
-
-  let exited = false;
-
-  process.exited.finally(() => {
-    exited = true;
-  });
-
-  try {
-    process.kill("SIGTERM");
-  } catch { }
-
-  if (pendingForcedKill.has(process as unknown as object)) {
-    return;
-  }
-
-  pendingForcedKill.add(process as unknown as object);
-
-  setTimeout(() => {
-    pendingForcedKill.delete(process as unknown as object);
-
-    if (exited) return;
-
-    try {
-      process.kill("SIGKILL");
-    } catch { }
-  }, FORCE_KILL_TIMEOUT_MS);
-};
-
 const spawnMusicStream = async (
   options: TMusicOptions,
 ): Promise<TMusicStreamResult> => {
+  options.signal.throwIfAborted();
   const ffmpegPath = getFfmpegBinaryPath();
   options.log("Using FFmpeg binary at:", ffmpegPath);
 
@@ -144,36 +111,34 @@ const spawnMusicStream = async (
       error: options.error,
       debug: options.debug,
       proxy: options.proxy,
+      metadataTimeoutSeconds: options.metadataTimeoutSeconds,
+      signal: options.signal,
     };
 
-    // metadata and audio are two independent yt-dlp runs, and each one pays
-    // the full extraction cost. Running them side by side halves the wait
-    // before the first audio byte instead of paying both in sequence.
-    const [metadataResult, pipeResult] = await Promise.allSettled([
-      fetchYouTubeMetadata(options.sourceUrl, ytDlpOptions),
-      spawnYouTubeAudioPipe(options.sourceUrl, ytDlpOptions),
-    ]);
+    const stream = await spawnYouTubeAudioPipe(options.sourceUrl, ytDlpOptions);
+    ytDlpProcess = stream.process;
 
-    if (pipeResult.status === "rejected") {
-      throw pipeResult.reason;
+    if (ytDlpProcess.stderr && typeof ytDlpProcess.stderr !== "number") {
+      readLines(ytDlpProcess.stderr, (line) => logYtDlpLine(line, options)).catch(
+        (error: unknown) => options.error("[yt-dlp stderr error]", error),
+      );
     }
 
-    if (metadataResult.status === "rejected") {
-      terminateProcess(pipeResult.value);
+    try {
+      const metadata = await stream.metadata;
+      options.signal.throwIfAborted();
 
-      throw metadataResult.reason;
+      if (!ytDlpProcess.stdout) {
+        throw new Error("yt-dlp pipe is not available");
+      }
+
+      title = metadata.title;
+      thumbnailUrl = metadata.thumbnailUrl;
+      durationSeconds = metadata.durationSeconds;
+    } catch (error) {
+      terminateProcess(ytDlpProcess);
+      throw error;
     }
-
-    if (!pipeResult.value.stdout) {
-      terminateProcess(pipeResult.value);
-
-      throw new Error("yt-dlp pipe is not available");
-    }
-
-    title = metadataResult.value.title;
-    thumbnailUrl = metadataResult.value.thumbnailUrl;
-    durationSeconds = metadataResult.value.durationSeconds;
-    ytDlpProcess = pipeResult.value;
 
     inputSource = "pipe:0";
     inputArgs = [];
@@ -243,24 +208,24 @@ const spawnMusicStream = async (
   options.debug("Starting music stream with FFmpeg...");
   options.debug("Command:", ffmpegPath, ...ffmpegArgs);
 
-  const ffmpegProcess = Bun.spawn({
-    cmd: [ffmpegPath, ...ffmpegArgs],
-    stdout: "ignore",
-    stderr: "pipe",
-    stdin: ytDlpProcess?.stdout ?? "ignore",
-  });
+  let ffmpegProcess;
+
+  try {
+    ffmpegProcess = Bun.spawn({
+      cmd: [ffmpegPath, ...ffmpegArgs],
+      stdout: "ignore",
+      stderr: "pipe",
+      stdin: ytDlpProcess?.stdout ?? "ignore",
+    });
+  } catch (error) {
+    terminateProcess(ytDlpProcess);
+    throw error;
+  }
 
   if (ffmpegProcess.stderr) {
     readLines(ffmpegProcess.stderr, (line) =>
       logFfmpegLine(line, options),
     ).catch((err: unknown) => options.error("[FFmpeg stderr error]", err));
-  }
-
-  // extractor, proxy and cookie diagnostics, most of it routine progress
-  if (ytDlpProcess?.stderr && typeof ytDlpProcess.stderr !== "number") {
-    readLines(ytDlpProcess.stderr, (line) => logYtDlpLine(line, options)).catch(
-      (err: unknown) => options.error("[yt-dlp stderr error]", err),
-    );
   }
 
   if (ytDlpProcess) {

@@ -59,6 +59,8 @@ download leaves the working one untouched and playback is not interrupted.
 
 - **Bitrate** — the audio bitrate for the stream (default `128k`).
 - **Proxy URL** — optional proxy for YouTube requests.
+- **YouTube metadata timeout** — seconds to wait for track metadata before
+  giving up (default `25`, range `1`–`120`).
 
 ## Screenshots
 

@@ -15,6 +15,10 @@ import {
 import { killMusicStream, spawnMusicStream } from "./ffmpeg";
 import { setDataDir } from "./paths";
 import {
+  DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS,
+  MAX_YT_DLP_METADATA_TIMEOUT_SECONDS,
+} from "./yt-dlp";
+import {
   clearAllChannelStates,
   enqueueSource,
   formatSourceLabel,
@@ -34,6 +38,7 @@ type TCleanupContext = Pick<TMusicContext, "logger"> &
 type PlaybackSettings = {
   bitrate: string;
   proxy?: string;
+  metadataTimeoutSeconds: number;
 };
 
 let binariesReady = false;
@@ -48,8 +53,11 @@ const cleanupChannel = (ctx: TCleanupContext, channelId: number): void => {
 
   if (!state) return;
 
-  killMusicStream(state.ffmpegProcess);
+  const playback = state.playback;
+  state.playback = null;
+  playback?.abort(new Error("Music playback was cancelled."));
 
+  killMusicStream(state.ffmpegProcess);
   state.ffmpegProcess = null;
 
   if (state.producerCloseHandler && state.audioProducer) {
@@ -160,7 +168,7 @@ const startMusicStream = async (
   ctx: TMusicContext,
   channelId: number,
   sourceUrl: string,
-  options: PlaybackSettings,
+  getPlaybackSettings: () => PlaybackSettings,
   invokerUserId: number,
 ): Promise<string> => {
   const state = getState(channelId);
@@ -173,6 +181,9 @@ const startMusicStream = async (
     throw new Error("Music is already starting. Please wait.");
   }
 
+  const playback = new AbortController();
+  const { signal } = playback;
+  state.playback = playback;
   state.streamStarting = true;
   // let everyone in the channel see the wait; resolving the source takes seconds
   publishPlayerState(ctx, channelId);
@@ -192,7 +203,7 @@ const startMusicStream = async (
 
     const audioSsrc = Math.floor(Math.random() * 1e9);
 
-    state.audioTransport = await router.createPlainTransport({
+    const audioTransport = await router.createPlainTransport({
       listenIp: {
         ip,
         announcedIp: announcedAddress,
@@ -202,7 +213,13 @@ const startMusicStream = async (
       enableSrtp: false,
     });
 
-    state.audioProducer = await state.audioTransport.produce({
+    if (signal.aborted) {
+      audioTransport.close();
+      signal.throwIfAborted();
+    }
+
+    state.audioTransport = audioTransport;
+    const audioProducer = await audioTransport.produce({
       kind: "audio",
       rtpParameters: {
         codecs: [
@@ -219,39 +236,48 @@ const startMusicStream = async (
       },
     });
 
+    if (signal.aborted) {
+      audioProducer.close();
+      signal.throwIfAborted();
+    }
+
+    state.audioProducer = audioProducer;
     ctx.logger.log("Final source URL:", sourceUrl);
 
+    const settings = getPlaybackSettings();
     const result = await spawnMusicStream({
       sourceUrl,
       audioPayloadType: 111,
       audioSsrc,
       rtpHost: ip,
-      audioRtpPort: state.audioTransport.tuple.localPort,
+      audioRtpPort: audioTransport.tuple.localPort,
       volume: state.volume,
-      bitrate: options.bitrate,
-      proxy: options.proxy,
+      ...settings,
+      signal,
       log: ctx.logger.log,
       error: ctx.logger.error,
       debug: ctx.logger.debug,
       onEnd: () => {
+        if (state.playback !== playback) return;
+
         ctx.logger.log("Music ended in channel", channelId);
-
-        const queueHasItems = state.queue.length > 0;
-        const shouldStartNext =
-          state.endAction === "next" ||
-          (state.endAction !== "stop" && queueHasItems);
-
-        state.endAction = "none";
         cleanupChannel(ctx, channelId);
 
-        if (shouldStartNext) {
-          playNextInQueue(ctx, channelId, options).catch((err: unknown) =>
-            ctx.logger.error("Failed to start the next track", err),
+        if (state.queue.length > 0) {
+          playNextInQueue(ctx, channelId, getPlaybackSettings).catch(
+            (error: unknown) =>
+              ctx.logger.error("Failed to start the next track", error),
           );
         }
       },
     });
 
+    if (signal.aborted) {
+      killMusicStream(result.process);
+      signal.throwIfAborted();
+    }
+
+    state.ffmpegProcess = result.process;
     state.streamHandle = ctx.voice.createStream({
       key: "music",
       channelId,
@@ -259,38 +285,35 @@ const startMusicStream = async (
       avatarUrl: "https://i.imgur.com/uVBNUK9.png",
       bannerUrl: result.thumbnailUrl,
       producers: {
-        audio: state.audioProducer,
+        audio: audioProducer,
       },
     });
 
     state.producerCloseHandler = () => cleanupChannel(ctx, channelId);
 
-    state.audioProducer.observer.on("close", state.producerCloseHandler);
+    audioProducer.observer.on("close", state.producerCloseHandler);
 
-    state.ffmpegProcess = result.process;
     state.currentSong = result.title;
     state.currentInvokerUserId = invokerUserId;
     state.currentThumbnailUrl = result.thumbnailUrl ?? null;
     state.playbackStartedAtEpochMs = Date.now();
     state.currentTrackDurationSeconds = result.durationSeconds ?? null;
     state.streamActive = true;
-    state.endAction = "none";
     state.streamStarting = false;
 
     publishPlayerState(ctx, channelId);
 
     return `Now playing: ${result.title}`;
-  } catch (err) {
-    state.streamStarting = false;
-    cleanupChannel(ctx, channelId);
-    throw err;
+  } catch (error) {
+    if (state.playback === playback) cleanupChannel(ctx, channelId);
+    throw error;
   }
 };
 
 const playNextInQueue = async (
   ctx: TMusicContext,
   channelId: number,
-  options: PlaybackSettings,
+  getPlaybackSettings: () => PlaybackSettings,
 ): Promise<string> => {
   const nextItem = takeNextFromQueue(channelId);
 
@@ -304,7 +327,7 @@ const playNextInQueue = async (
     ctx,
     channelId,
     nextItem.sourceUrl,
-    options,
+    getPlaybackSettings,
     nextItem.invokerUserId,
   );
 };
@@ -335,20 +358,22 @@ const onLoad = async (ctx: TMusicContext) => {
       type: "string",
       defaultValue: "",
     },
+    {
+      key: "metadata-timeout-seconds",
+      name: "YouTube metadata timeout",
+      description: `Seconds to wait for YouTube metadata, from 1 to ${MAX_YT_DLP_METADATA_TIMEOUT_SECONDS}.`,
+      type: "number",
+      defaultValue: DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS,
+    },
   ] as const);
 
   const getPlaybackSettings = (): PlaybackSettings => ({
     bitrate: settings.get("bitrate"),
     proxy: settings.get("proxy"),
+    metadataTimeoutSeconds: settings.get("metadata-timeout-seconds"),
   });
 
   ctx.events.on("voice:runtime_closed", ({ channelId }) => {
-    const state = getExistingState(channelId);
-
-    if (state) {
-      state.endAction = "stop";
-    }
-
     cleanupChannel(ctx, channelId);
   });
 
@@ -387,7 +412,7 @@ const onLoad = async (ctx: TMusicContext) => {
         ctx,
         channelId,
         sourceUrl,
-        getPlaybackSettings(),
+        getPlaybackSettings,
         invoker.userId,
       );
 
@@ -439,15 +464,13 @@ const onLoad = async (ctx: TMusicContext) => {
         const message = await playNextInQueue(
           ctx,
           channelId,
-          getPlaybackSettings(),
+          getPlaybackSettings,
         );
 
         return buildActionResult(ctx, message, channelId);
       }
 
-      // the ffmpeg exit handler picks the next track up
-      state.endAction = "next";
-      cleanupChannel(ctx, channelId);
+      killMusicStream(state.ffmpegProcess);
 
       return buildActionResult(ctx, "Skipping current track...", channelId);
     },
@@ -465,6 +488,11 @@ const onLoad = async (ctx: TMusicContext) => {
         "You must be in a voice channel to control the queue.",
       );
       const state = getState(channelId);
+
+      if (state.streamStarting) {
+        throw new Error("Music is still starting. Try again in a moment.");
+      }
+
       const selectedItem = removeQueueItem(channelId, payload.position);
 
       if (!selectedItem) {
@@ -476,7 +504,7 @@ const onLoad = async (ctx: TMusicContext) => {
           ctx,
           channelId,
           selectedItem.sourceUrl,
-          getPlaybackSettings(),
+          getPlaybackSettings,
           selectedItem.invokerUserId,
         );
 
@@ -484,8 +512,7 @@ const onLoad = async (ctx: TMusicContext) => {
       }
 
       state.queue.unshift(selectedItem);
-      state.endAction = "next";
-      cleanupChannel(ctx, channelId);
+      killMusicStream(state.ffmpegProcess);
 
       return buildActionResult(
         ctx,
@@ -532,12 +559,6 @@ const onLoad = async (ctx: TMusicContext) => {
         invoker.currentVoiceChannelId,
         "You must be in a voice channel to stop music.",
       );
-      const state = getExistingState(channelId);
-
-      if (state) {
-        state.endAction = "stop";
-      }
-
       // unconditional, so a half started stream is recoverable too
       cleanupChannel(ctx, channelId);
 
@@ -580,12 +601,6 @@ const onLoad = async (ctx: TMusicContext) => {
 
 const onUnload = (ctx: UnloadPluginContext) => {
   for (const channelId of getChannelIds()) {
-    const state = getExistingState(channelId);
-
-    if (state) {
-      state.endAction = "stop";
-    }
-
     cleanupChannel(ctx, channelId);
   }
 
