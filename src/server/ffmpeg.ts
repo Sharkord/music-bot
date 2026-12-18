@@ -28,6 +28,7 @@ type TMusicOptions = {
   volume?: number; // 0-100, default 100
   bitrate?: string;
   proxy?: string;
+  metadataTimeoutSeconds: number;
   signal: AbortSignal;
   log: (...messages: unknown[]) => void;
   error: (...messages: unknown[]) => void;
@@ -110,6 +111,7 @@ const spawnMusicStream = async (
       error: options.error,
       debug: options.debug,
       proxy: options.proxy,
+      metadataTimeoutSeconds: options.metadataTimeoutSeconds,
       signal: options.signal,
     };
 

@@ -15,6 +15,10 @@ import {
 import { killMusicStream, spawnMusicStream } from "./ffmpeg";
 import { setDataDir } from "./paths";
 import {
+  DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS,
+  MAX_YT_DLP_METADATA_TIMEOUT_SECONDS,
+} from "./yt-dlp";
+import {
   clearAllChannelStates,
   enqueueSource,
   formatSourceLabel,
@@ -34,6 +38,7 @@ type TCleanupContext = Pick<TMusicContext, "logger"> &
 type PlaybackSettings = {
   bitrate: string;
   proxy?: string;
+  metadataTimeoutSeconds: number;
 };
 
 let binariesReady = false;
@@ -163,7 +168,7 @@ const startMusicStream = async (
   ctx: TMusicContext,
   channelId: number,
   sourceUrl: string,
-  options: PlaybackSettings,
+  getPlaybackSettings: () => PlaybackSettings,
   invokerUserId: number,
 ): Promise<string> => {
   const state = getState(channelId);
@@ -239,6 +244,7 @@ const startMusicStream = async (
     state.audioProducer = audioProducer;
     ctx.logger.log("Final source URL:", sourceUrl);
 
+    const settings = getPlaybackSettings();
     const result = await spawnMusicStream({
       sourceUrl,
       audioPayloadType: 111,
@@ -246,7 +252,7 @@ const startMusicStream = async (
       rtpHost: ip,
       audioRtpPort: audioTransport.tuple.localPort,
       volume: state.volume,
-      ...options,
+      ...settings,
       signal,
       log: ctx.logger.log,
       error: ctx.logger.error,
@@ -258,7 +264,7 @@ const startMusicStream = async (
         cleanupChannel(ctx, channelId);
 
         if (state.queue.length > 0) {
-          playNextInQueue(ctx, channelId, options).catch(
+          playNextInQueue(ctx, channelId, getPlaybackSettings).catch(
             (error: unknown) =>
               ctx.logger.error("Failed to start the next track", error),
           );
@@ -307,7 +313,7 @@ const startMusicStream = async (
 const playNextInQueue = async (
   ctx: TMusicContext,
   channelId: number,
-  options: PlaybackSettings,
+  getPlaybackSettings: () => PlaybackSettings,
 ): Promise<string> => {
   const nextItem = takeNextFromQueue(channelId);
 
@@ -321,7 +327,7 @@ const playNextInQueue = async (
     ctx,
     channelId,
     nextItem.sourceUrl,
-    options,
+    getPlaybackSettings,
     nextItem.invokerUserId,
   );
 };
@@ -352,11 +358,19 @@ const onLoad = async (ctx: TMusicContext) => {
       type: "string",
       defaultValue: "",
     },
+    {
+      key: "metadata-timeout-seconds",
+      name: "YouTube metadata timeout",
+      description: `Seconds to wait for YouTube metadata, from 1 to ${MAX_YT_DLP_METADATA_TIMEOUT_SECONDS}.`,
+      type: "number",
+      defaultValue: DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS,
+    },
   ] as const);
 
   const getPlaybackSettings = (): PlaybackSettings => ({
     bitrate: settings.get("bitrate"),
     proxy: settings.get("proxy"),
+    metadataTimeoutSeconds: settings.get("metadata-timeout-seconds"),
   });
 
   ctx.events.on("voice:runtime_closed", ({ channelId }) => {
@@ -398,7 +412,7 @@ const onLoad = async (ctx: TMusicContext) => {
         ctx,
         channelId,
         sourceUrl,
-        getPlaybackSettings(),
+        getPlaybackSettings,
         invoker.userId,
       );
 
@@ -450,7 +464,7 @@ const onLoad = async (ctx: TMusicContext) => {
         const message = await playNextInQueue(
           ctx,
           channelId,
-          getPlaybackSettings(),
+          getPlaybackSettings,
         );
 
         return buildActionResult(ctx, message, channelId);
@@ -490,7 +504,7 @@ const onLoad = async (ctx: TMusicContext) => {
           ctx,
           channelId,
           selectedItem.sourceUrl,
-          getPlaybackSettings(),
+          getPlaybackSettings,
           selectedItem.invokerUserId,
         );
 

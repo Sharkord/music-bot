@@ -16,10 +16,12 @@ type TYtDlpOptions = {
   debug: (...messages: unknown[]) => void;
   error: (...messages: unknown[]) => void;
   proxy?: string;
+  metadataTimeoutSeconds: number;
   signal: AbortSignal;
 };
 
-const YT_DLP_METADATA_TIMEOUT_MS = 25000;
+const DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS = 25;
+const MAX_YT_DLP_METADATA_TIMEOUT_SECONDS = 120;
 const YT_DLP_HEARTBEAT_MS = 5000;
 const YT_DLP_METADATA_POLL_MS = 100;
 const YT_DLP_SOCKET_TIMEOUT_SECONDS = 15;
@@ -102,10 +104,11 @@ const waitForMetadata = async (
   sourceUrl: string,
   options: TYtDlpOptions,
 ): Promise<TYtDlpMetadataResult> => {
+  const timeoutMs = options.metadataTimeoutSeconds * 1000;
   const startedAt = performance.now();
   let nextHeartbeat = YT_DLP_HEARTBEAT_MS;
 
-  while (performance.now() - startedAt < YT_DLP_METADATA_TIMEOUT_MS) {
+  while (performance.now() - startedAt < timeoutMs) {
     options.signal.throwIfAborted();
     const exit = process.exitCode ?? process.signalCode;
     const content = await readFile(metadataPath, "utf8");
@@ -133,15 +136,25 @@ const waitForMetadata = async (
   }
 
   options.signal.throwIfAborted();
-  throw new Error(`yt-dlp metadata timed out after ${YT_DLP_METADATA_TIMEOUT_MS / 1000}s`);
+  throw new Error(`yt-dlp metadata timed out after ${options.metadataTimeoutSeconds}s`);
 };
 
 const spawnYouTubeAudioPipe = async (
   sourceUrl: string,
   options: TYtDlpOptions,
 ) => {
-  const { signal } = options;
+  const { metadataTimeoutSeconds, signal } = options;
   signal.throwIfAborted();
+
+  if (
+    !Number.isInteger(metadataTimeoutSeconds) ||
+    metadataTimeoutSeconds < 1 ||
+    metadataTimeoutSeconds > MAX_YT_DLP_METADATA_TIMEOUT_SECONDS
+  ) {
+    throw new Error(
+      `YouTube metadata timeout must be a whole number between 1 and ${MAX_YT_DLP_METADATA_TIMEOUT_SECONDS} seconds.`,
+    );
+  }
 
   const baseArgs = await getYtDlpBaseArgs(options);
   const metadataDir = await mkdtemp(join(tmpdir(), "sharkord-music-"));
@@ -197,4 +210,10 @@ const spawnYouTubeAudioPipe = async (
   }
 };
 
-export { isYouTubeUrl, logYtDlpLine, spawnYouTubeAudioPipe };
+export {
+  DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS,
+  MAX_YT_DLP_METADATA_TIMEOUT_SECONDS,
+  isYouTubeUrl,
+  logYtDlpLine,
+  spawnYouTubeAudioPipe,
+};

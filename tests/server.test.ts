@@ -55,6 +55,7 @@ type TMetadata = {
 };
 
 type TPlaybackOptions = {
+  metadataTimeoutSeconds: number;
   signal: AbortSignal;
 };
 
@@ -68,6 +69,8 @@ let spawnedCommands: unknown[] = [];
 
 const originalSpawn = Bun.spawn;
 const {
+  DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS,
+  MAX_YT_DLP_METADATA_TIMEOUT_SECONDS,
   spawnYouTubeAudioPipe: spawnRealYouTubeAudioPipe,
 } = await import("../src/server/yt-dlp");
 
@@ -77,6 +80,7 @@ const baseOptions = (sourceUrl: string) => ({
   audioSsrc: 1234,
   rtpHost: "127.0.0.1",
   audioRtpPort: 4000,
+  metadataTimeoutSeconds: DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS,
   signal: new AbortController().signal,
   log: () => {},
   error: () => {},
@@ -96,6 +100,8 @@ mock.module("@sharkord/plugin-sdk", () => ({
 }));
 
 mock.module("../src/server/yt-dlp", () => ({
+  DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS,
+  MAX_YT_DLP_METADATA_TIMEOUT_SECONDS,
   isYouTubeUrl: (url: string) =>
     url.includes("youtube.com") ||
     url.includes("youtu.be") ||
@@ -137,7 +143,10 @@ afterEach(() => {
 });
 
 describe("yt-dlp metadata lifecycle", () => {
-  test("terminates the process and cleans up on abort", async () => {
+  test.each([
+    ["timeout", "yt-dlp metadata timed out after 1s"],
+    ["abort", "cancelled playback"],
+  ])("terminates the process and cleans up on %s", async (mode, message) => {
     let metadataPath = "";
     const controller = new AbortController();
     const originalOptions = baseOptions("https://youtu.be/abc");
@@ -156,12 +165,13 @@ describe("yt-dlp metadata lifecycle", () => {
     const stream = await spawnRealYouTubeAudioPipe(originalOptions.sourceUrl, {
       ...originalOptions,
       signal: controller.signal,
+      metadataTimeoutSeconds: 1,
     });
 
     try {
-      controller.abort(new Error("cancelled playback"));
+      if (mode === "abort") controller.abort(new Error(message));
 
-      await expect(stream.metadata).rejects.toThrow("cancelled playback");
+      await expect(stream.metadata).rejects.toThrow(message);
       expect(await stream.process.exited).not.toBe(0);
 
       const metadataDir = dirname(metadataPath);
@@ -273,6 +283,7 @@ type TPush = {
 const createContext = () => {
   const actions = new Map<string, TAction>();
   const pushes: TPush[] = [];
+  let metadataTimeoutSeconds = DEFAULT_YT_DLP_METADATA_TIMEOUT_SECONDS;
   const producer = {
     observer: { on: mock(() => {}), off: mock(() => {}) },
     close: mock(() => {}),
@@ -297,7 +308,11 @@ const createContext = () => {
     },
     settings: {
       register: async () => ({
-        get: (key: string) => (key === "bitrate" ? "128k" : ""),
+        get: (key: string) => {
+          if (key === "metadata-timeout-seconds") return metadataTimeoutSeconds;
+
+          return key === "bitrate" ? "128k" : "";
+        },
       }),
     },
     ui: { enable: () => {} },
@@ -306,7 +321,14 @@ const createContext = () => {
     commands: { register: () => {} },
   };
 
-  return { actions, ctx, pushes };
+  return {
+    actions,
+    ctx,
+    pushes,
+    setMetadataTimeout: (value: number) => {
+      metadataTimeoutSeconds = value;
+    },
+  };
 };
 
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -342,6 +364,38 @@ describe("playMusic", () => {
       currentSong: next,
       streamActive: true,
     });
+  });
+
+  test("automatically queued tracks read the latest timeout", async () => {
+    const { actions, ctx, setMetadataTimeout } = createContext();
+    await server.onLoad(ctx as never);
+
+    const times: number[] = [];
+    metadataImpl = async (_url, options) => {
+      times.push(options.metadataTimeoutSeconds);
+      return { title: "Track" };
+    };
+    pipeImpl = async () => createFakeProcess();
+    const playbackEnded = deferred<number>();
+    const spawn = Bun.spawn;
+    (Bun as unknown as { spawn: unknown }).spawn = (options: never) => {
+      const process = spawn(options) as unknown as TFakeProcess;
+
+      return spawnedCommands.length === 1
+        ? { ...process, exited: playbackEnded.promise }
+        : process;
+    };
+
+    const play = actions.get("playMusic")!;
+    const invoker = { currentVoiceChannelId: 55, userId: 7 };
+    await play.executes(invoker, { query: "https://youtu.be/one" });
+    await play.executes(invoker, { query: "https://youtu.be/two" });
+
+    setMetadataTimeout(45);
+    playbackEnded.resolve(0);
+    await settle();
+
+    expect(times).toEqual([25, 45]);
   });
 
   test("announces the starting state before the source resolves", async () => {
