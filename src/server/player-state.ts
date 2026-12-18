@@ -14,6 +14,7 @@ type TQueueItem = {
 };
 
 type ChannelStreamState = {
+  playback: AbortController | null;
   ffmpegProcess: TMusicStreamResult["process"] | null;
   audioProducer: Producer | null;
   audioTransport: PlainTransport<AppData> | null;
@@ -30,7 +31,6 @@ type ChannelStreamState = {
   currentTrackDurationSeconds: number | null;
   volume: number;
   queue: TQueueItem[];
-  endAction: "none" | "next" | "stop";
 };
 
 const DEFAULT_VOLUME = 50;
@@ -38,6 +38,7 @@ const DEFAULT_VOLUME = 50;
 const channelStreams = new Map<number, ChannelStreamState>();
 
 const createInitialState = (): ChannelStreamState => ({
+  playback: null,
   ffmpegProcess: null,
   audioProducer: null,
   audioTransport: null,
@@ -54,7 +55,6 @@ const createInitialState = (): ChannelStreamState => ({
   currentTrackDurationSeconds: null,
   volume: DEFAULT_VOLUME,
   queue: [],
-  endAction: "none",
 });
 
 const getState = (channelId: number): ChannelStreamState => {

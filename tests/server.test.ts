@@ -6,6 +6,8 @@ import {
   mock,
   test,
 } from "bun:test";
+import { existsSync } from "node:fs";
+import { dirname } from "node:path";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -52,12 +54,22 @@ type TMetadata = {
   durationSeconds?: number;
 };
 
-let metadataImpl: (url: string) => Promise<TMetadata>;
+type TPlaybackOptions = {
+  signal: AbortSignal;
+};
+
+let metadataImpl: (
+  url: string,
+  options: TPlaybackOptions,
+) => Promise<TMetadata>;
 let pipeImpl: (url: string) => Promise<TFakeProcess>;
 let ytDlpCalls: string[] = [];
 let spawnedCommands: unknown[] = [];
 
 const originalSpawn = Bun.spawn;
+const {
+  spawnYouTubeAudioPipe: spawnRealYouTubeAudioPipe,
+} = await import("../src/server/yt-dlp");
 
 const baseOptions = (sourceUrl: string) => ({
   sourceUrl,
@@ -65,6 +77,7 @@ const baseOptions = (sourceUrl: string) => ({
   audioSsrc: 1234,
   rtpHost: "127.0.0.1",
   audioRtpPort: 4000,
+  signal: new AbortController().signal,
   log: () => {},
   error: () => {},
   debug: () => {},
@@ -87,15 +100,10 @@ mock.module("../src/server/yt-dlp", () => ({
     url.includes("youtube.com") ||
     url.includes("youtu.be") ||
     url.startsWith("ytsearch:"),
-  fetchYouTubeMetadata: (url: string) => {
-    ytDlpCalls.push(`metadata:${url}`);
-
-    return metadataImpl(url);
-  },
-  spawnYouTubeAudioPipe: (url: string) => {
+  spawnYouTubeAudioPipe: async (url: string, options: TPlaybackOptions) => {
     ytDlpCalls.push(`audio:${url}`);
 
-    return pipeImpl(url);
+    return { process: await pipeImpl(url), metadata: metadataImpl(url, options) };
   },
   logYtDlpLine: () => {},
 }));
@@ -105,6 +113,7 @@ mock.module("../src/server/downloads", () => ({
   downloadBinary: async () => {},
   ensureRequiredBinaries: async () => {},
   isBinaryDownloading: () => false,
+  pathExists: async () => false,
 }));
 
 const { spawnMusicStream } = await import("../src/server/ffmpeg");
@@ -127,28 +136,65 @@ afterEach(() => {
   (Bun as unknown as { spawn: unknown }).spawn = originalSpawn;
 });
 
+describe("yt-dlp metadata lifecycle", () => {
+  test("terminates the process and cleans up on abort", async () => {
+    let metadataPath = "";
+    const controller = new AbortController();
+    const originalOptions = baseOptions("https://youtu.be/abc");
+
+    (Bun as unknown as { spawn: unknown }).spawn = ({ cmd }: { cmd: string[] }) => {
+      metadataPath = cmd[cmd.indexOf("--print-to-file") + 2] ?? "";
+      expect(metadataPath).toBeTruthy();
+
+      return originalSpawn({
+        cmd: [process.execPath, "-e", "setTimeout(() => {}, 3500)"],
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+    };
+
+    const stream = await spawnRealYouTubeAudioPipe(originalOptions.sourceUrl, {
+      ...originalOptions,
+      signal: controller.signal,
+    });
+
+    try {
+      controller.abort(new Error("cancelled playback"));
+
+      await expect(stream.metadata).rejects.toThrow("cancelled playback");
+      expect(await stream.process.exited).not.toBe(0);
+
+      const metadataDir = dirname(metadataPath);
+      for (let retries = 0; retries < 50 && existsSync(metadataDir); retries++) {
+        await Bun.sleep(10);
+      }
+
+      expect(existsSync(metadataDir)).toBe(false);
+    } finally {
+      if (stream.process.exitCode === null && stream.process.signalCode === null) {
+        stream.process.kill();
+      }
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // spawnMusicStream
 // ---------------------------------------------------------------------------
 
 describe("spawnMusicStream", () => {
-  test("starts the audio pipe without waiting for the metadata", async () => {
+  test("uses one yt-dlp process for metadata and audio", async () => {
     const metadata = deferred<TMetadata>();
-    const pipe = deferred<TFakeProcess>();
 
     metadataImpl = () => metadata.promise;
-    pipeImpl = () => pipe.promise;
+    pipeImpl = async () => createFakeProcess();
 
     const pending = spawnMusicStream(baseOptions("https://youtu.be/abc"));
 
-    // both yt-dlp runs start together, so the slower one is not paid twice
-    expect(ytDlpCalls).toEqual([
-      "metadata:https://youtu.be/abc",
-      "audio:https://youtu.be/abc",
-    ]);
+    expect(ytDlpCalls).toEqual(["audio:https://youtu.be/abc"]);
+    expect(spawnedCommands).toEqual([]);
 
     metadata.resolve({ title: "Track", durationSeconds: 42 });
-    pipe.resolve(createFakeProcess());
 
     const result = await pending;
 
@@ -266,6 +312,38 @@ const createContext = () => {
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 describe("playMusic", () => {
+  test("a stopped startup cannot replace the next track", async () => {
+    const { actions, ctx, pushes } = createContext();
+    await server.onLoad(ctx as never);
+
+    const metadata = deferred<TMetadata>();
+    const pipe = createFakeProcess();
+    let startupSignal: AbortSignal | undefined;
+    pipeImpl = async () => pipe;
+    metadataImpl = (_url, options) => {
+      startupSignal = options.signal;
+      return metadata.promise;
+    };
+
+    const invoker = { currentVoiceChannelId: 55, userId: 7 };
+    const play = actions.get("playMusic")!;
+    const pending = play.executes(invoker, { query: "https://youtu.be/abc" });
+    await settle();
+    await actions.get("stopMusic")!.executes(invoker, undefined);
+    expect(startupSignal?.aborted).toBe(true);
+
+    const next = "https://example.com/next.mp3";
+    await play.executes(invoker, { query: next });
+    metadata.resolve({ title: "Cancelled track" });
+
+    await expect(pending).rejects.toThrow("Music playback was cancelled.");
+    expect(pipe.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(pushes.at(-1)?.player).toMatchObject({
+      currentSong: next,
+      streamActive: true,
+    });
+  });
+
   test("announces the starting state before the source resolves", async () => {
     const { actions, ctx, pushes } = createContext();
 

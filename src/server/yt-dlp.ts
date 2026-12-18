@@ -1,5 +1,9 @@
-import { getCookiesPath, getYtDlpBinaryPath } from "./paths";
+import { mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { pathExists } from "./downloads";
+import { getCookiesPath, getYtDlpBinaryPath } from "./paths";
+import { terminateProcess } from "./process";
 
 type TYtDlpMetadataResult = {
   title: string;
@@ -12,48 +16,32 @@ type TYtDlpOptions = {
   debug: (...messages: unknown[]) => void;
   error: (...messages: unknown[]) => void;
   proxy?: string;
+  signal: AbortSignal;
 };
 
-const YT_DLP_COMMAND_TIMEOUT_MS = 25000;
+const YT_DLP_METADATA_TIMEOUT_MS = 25000;
 const YT_DLP_HEARTBEAT_MS = 5000;
+const YT_DLP_METADATA_POLL_MS = 100;
 const YT_DLP_SOCKET_TIMEOUT_SECONDS = 15;
-const YT_DLP_FORCE_KILL_TIMEOUT_MS = 1500;
-
-const terminateYtDlp = (process: ReturnType<typeof Bun.spawn>): void => {
-  try {
-    process.kill("SIGTERM");
-  } catch {}
-
-  setTimeout(() => {
-    try {
-      process.kill("SIGKILL");
-    } catch {}
-  }, YT_DLP_FORCE_KILL_TIMEOUT_MS);
-};
 
 const logYtDlpLine = (line: string, options: TYtDlpOptions): void => {
+  const safeLine = options.proxy
+    ? line.replaceAll(options.proxy, "[proxy URL]")
+    : line;
+
   if (line.startsWith("ERROR:")) {
-    options.error("[yt-dlp]", line);
+    options.error("[yt-dlp]", safeLine);
 
     return;
   }
 
   if (line.startsWith("WARNING:")) {
-    options.log("[yt-dlp]", line);
+    options.log("[yt-dlp]", safeLine);
 
     return;
   }
 
-  options.debug("[yt-dlp]", line);
-};
-
-/** progress rewrites the line with \r, so both terminators split output */
-const logYtDlpOutput = (text: string, options: TYtDlpOptions): void => {
-  for (const line of text.split(/\r\n|[\n\r]/)) {
-    const trimmedLine = line.trim();
-
-    if (trimmedLine) logYtDlpLine(trimmedLine, options);
-  }
+  options.debug("[yt-dlp]", safeLine);
 };
 
 const isYouTubeUrl = (url: string): boolean =>
@@ -68,7 +56,7 @@ const getYtDlpBaseArgs = async (options: TYtDlpOptions): Promise<string[]> => {
     : [];
   const proxyArgs = options.proxy ? ["--proxy", options.proxy] : [];
 
-  const baseArgs = [
+  return [
     "--js-runtimes",
     "bun",
     "--no-warnings",
@@ -78,105 +66,17 @@ const getYtDlpBaseArgs = async (options: TYtDlpOptions): Promise<string[]> => {
     ...cookiesArgs,
     ...proxyArgs,
   ];
-
-  options.log(`Yt-dlp base arguments:`, baseArgs.join(" "));
-
-  return baseArgs;
-};
-
-const runYtDlp = async (
-  cmd: string[],
-  label: string,
-  options: TYtDlpOptions,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> => {
-  options.log(`[yt-dlp] starting ${label}`);
-
-  const proc = Bun.spawn({
-    cmd,
-    stdout: "pipe",
-    stderr: "pipe",
-    stdin: "ignore",
-  });
-
-  const startedAt = Date.now();
-  const heartbeatId = setInterval(() => {
-    const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
-
-    options.log(`[yt-dlp] still running (${label}) after ${elapsedSeconds}s`);
-  }, YT_DLP_HEARTBEAT_MS);
-
-  let timeoutId: ReturnType<typeof setTimeout> | null = null;
-
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      options.error(
-        `[yt-dlp] ${label} timed out after ${YT_DLP_COMMAND_TIMEOUT_MS}ms`,
-      );
-
-      terminateYtDlp(proc);
-
-      reject(
-        new Error(
-          `yt-dlp ${label} timed out after ${YT_DLP_COMMAND_TIMEOUT_MS}ms`,
-        ),
-      );
-    }, YT_DLP_COMMAND_TIMEOUT_MS);
-  });
-
-  const commandPromise = Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]).then(([stdout, stderr, exitCode]) => ({ stdout, stderr, exitCode }));
-
-  try {
-    const { stdout, stderr, exitCode } = await Promise.race([
-      commandPromise,
-      timeoutPromise,
-    ]);
-
-    logYtDlpOutput(stderr, options);
-
-    options.log(`[yt-dlp] ${label} finished with exit code ${exitCode}`);
-
-    return { stdout, stderr, exitCode };
-  } finally {
-    clearInterval(heartbeatId);
-
-    if (timeoutId) {
-      clearTimeout(timeoutId);
-    }
-  }
 };
 
 const parseYtDlpMetadata = (
-  stdout: string,
+  json: string,
   sourceUrl: string,
 ): TYtDlpMetadataResult => {
-  const jsonText = stdout
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-
-  if (!jsonText) {
-    return { title: sourceUrl };
-  }
-
-  const parsed = JSON.parse(jsonText) as {
+  const metadata = JSON.parse(json) as {
     title?: unknown;
     thumbnail?: unknown;
     duration?: unknown;
-    entries?: Array<{
-      title?: unknown;
-      thumbnail?: unknown;
-      duration?: unknown;
-    }>;
   };
-
-  const metadata = Array.isArray(parsed.entries)
-    ? (parsed.entries.find(Boolean) ?? parsed)
-    : parsed;
 
   const title =
     typeof metadata.title === "string" && metadata.title.trim()
@@ -196,62 +96,105 @@ const parseYtDlpMetadata = (
   return { title, thumbnailUrl, durationSeconds };
 };
 
-const fetchYouTubeMetadata = async (
+const waitForMetadata = async (
+  process: ReturnType<typeof Bun.spawn>,
+  metadataPath: string,
   sourceUrl: string,
   options: TYtDlpOptions,
 ): Promise<TYtDlpMetadataResult> => {
-  const ytDlpPath = getYtDlpBinaryPath();
-  const base = await getYtDlpBaseArgs(options);
-  const cmd = [
-    ytDlpPath,
-    ...base,
-    "--dump-single-json",
-    "--skip-download",
-    sourceUrl,
-  ];
+  const startedAt = performance.now();
+  let nextHeartbeat = YT_DLP_HEARTBEAT_MS;
 
-  options.log("Fetching YouTube metadata via yt-dlp:", sourceUrl);
+  while (performance.now() - startedAt < YT_DLP_METADATA_TIMEOUT_MS) {
+    options.signal.throwIfAborted();
+    const exit = process.exitCode ?? process.signalCode;
+    const content = await readFile(metadataPath, "utf8");
+    options.signal.throwIfAborted();
+    const lineEnd = content.indexOf("\n");
 
-  const res = await runYtDlp(cmd, "metadata fetch", options);
+    if (lineEnd !== -1) {
+      return parseYtDlpMetadata(content.slice(0, lineEnd), sourceUrl);
+    }
 
-  if (res.exitCode !== 0) {
-    throw new Error(`yt-dlp metadata fetch failed (exit ${res.exitCode})`);
+    if (exit != null) {
+      throw new Error(`yt-dlp exited before providing metadata (${exit})`);
+    }
+
+    const elapsed = performance.now() - startedAt;
+
+    if (elapsed >= nextHeartbeat) {
+      options.log(
+        `[yt-dlp] waiting for metadata after ${Math.floor(elapsed / 1000)}s`,
+      );
+      nextHeartbeat += YT_DLP_HEARTBEAT_MS;
+    }
+
+    await Bun.sleep(YT_DLP_METADATA_POLL_MS);
   }
 
-  return parseYtDlpMetadata(res.stdout, sourceUrl);
+  options.signal.throwIfAborted();
+  throw new Error(`yt-dlp metadata timed out after ${YT_DLP_METADATA_TIMEOUT_MS / 1000}s`);
 };
 
 const spawnYouTubeAudioPipe = async (
   sourceUrl: string,
   options: TYtDlpOptions,
-): Promise<ReturnType<typeof Bun.spawn>> => {
-  const ytDlpPath = getYtDlpBinaryPath();
-  const base = await getYtDlpBaseArgs(options);
+) => {
+  const { signal } = options;
+  signal.throwIfAborted();
 
-  const cmd = [
-    ytDlpPath,
-    ...base,
-    "-f",
-    "bestaudio/best",
-    "-o",
-    "-",
-    sourceUrl,
-  ];
+  const baseArgs = await getYtDlpBaseArgs(options);
+  const metadataDir = await mkdtemp(join(tmpdir(), "sharkord-music-"));
+  const metadataPath = join(metadataDir, "metadata.jsonl");
+  const cleanUp = async () => {
+    try {
+      await rm(metadataPath, { force: true });
+      await rmdir(metadataDir);
+    } catch (error) {
+      options.error("[yt-dlp metadata cleanup]", error);
+    }
+  };
 
-  options.log("Starting yt-dlp streaming pipe:", cmd.join(" "));
+  try {
+    await writeFile(metadataPath, "", { mode: 0o600 });
+    signal.throwIfAborted();
 
-  return Bun.spawn({
-    cmd,
-    stdout: "pipe",
-    stderr: "pipe",
-    stdin: "ignore",
-  });
+    const process = Bun.spawn({
+      cmd: [
+        getYtDlpBinaryPath(),
+        ...baseArgs,
+        "--no-simulate",
+        "--print-to-file",
+        "before_dl:%(.{title,thumbnail,duration})j",
+        metadataPath.replaceAll("%", "%%"),
+        "-f",
+        "bestaudio/best",
+        "-o",
+        "-",
+        sourceUrl,
+      ],
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+    const metadata = waitForMetadata(
+      process,
+      metadataPath,
+      sourceUrl,
+      options,
+    ).catch((error: unknown) => {
+      terminateProcess(process);
+      throw error;
+    });
+
+    void Promise.allSettled([process.exited, metadata]).then(cleanUp);
+
+    return { process, metadata };
+  } catch (error) {
+    await cleanUp();
+
+    throw error;
+  }
 };
 
-export {
-  fetchYouTubeMetadata,
-  isYouTubeUrl,
-  logYtDlpLine,
-  spawnYouTubeAudioPipe,
-};
-export type { TYtDlpMetadataResult, TYtDlpOptions };
+export { isYouTubeUrl, logYtDlpLine, spawnYouTubeAudioPipe };
