@@ -1,7 +1,7 @@
 # Music Bot
 
 Music bot plugin for Sharkord that streams audio from YouTube or direct links
-into a voice channel. Built against **plugin SDK v2**.
+into a voice channel. Built against **plugin SDK v3**.
 
 ## Dependencies
 
@@ -11,7 +11,7 @@ plugin updates, so the binaries are only fetched once.
 
 yt-dlp comes from the [nightly builds](https://github.com/yt-dlp/yt-dlp-nightly-builds/releases),
 which track YouTube's extractor changes far more closely than the stable
-releases do. Pull a newer one at any time with `/update-yt-dlp`.
+releases do. `/update-yt-dlp` pulls it on demand.
 
 ## Manual Installation
 
@@ -29,7 +29,7 @@ to a voice channel:
 - **Skip** — moves to the next queued track.
 - **Volume** — the master level everyone hears. ffmpeg bakes the level in when
   a track starts, so a change applies from the next track on. To change what
-  *you* hear right now, use the volume control on the stream's card in the
+  _you_ hear right now, use the volume control on the stream's card in the
   voice channel, which Sharkord provides per listener.
 - Hover a queue row to play it immediately or drop it from the queue.
 
@@ -39,6 +39,10 @@ Access is the host's, not the plugin's: every action requires
 `JOIN_VOICE_CHANNELS` by default, and the player button is only shown to roles
 that hold it. A server owner narrows either of those per role under the plugin's
 permissions, without touching plugin settings.
+
+**Skip or remove other people's tracks** is a second plugin permission, granted
+to everyone by default. Without it, a user can still stop, skip or remove the
+tracks they queued themselves, but not anyone else's.
 
 The panel reads that back through `useCanUseAction`, so a control the user is
 not allowed to use is disabled rather than failing on click. The server checks
@@ -78,7 +82,9 @@ following solutions:
 
 ## Development
 
-Set `SHARKORD_PLUGINS_PATH` in `.env` and every `bun run build` lands straight in
-your server's plugins directory.
+Run `bun run setup` once to clone and link the SDK, then set
+`SHARKORD_PLUGINS_PATH` in `.env` and `bun dev` rebuilds into your server's
+plugins directory on save. `bun run build` makes a release build and
+`bun run publish` publishes it to the `origin` remote.
 
 `bun test` runs the unit tests.

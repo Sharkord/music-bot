@@ -106,11 +106,13 @@ const downloadFile = async (
   url: string,
   outputPath: string,
   logger: TDownloadLogger,
+  signal: AbortSignal,
 ): Promise<void> => {
   await ensureDir(path.dirname(outputPath), logger);
   logger.log(`Starting download from ${url} to ${outputPath}`);
 
-  const res = await fetch(url);
+  // aborting also errors the body stream, so the read loop below stops too
+  const res = await fetch(url, { signal });
 
   if (!res.ok) {
     throw new Error(`Failed to download file: ${res.status} ${res.statusText}`);
@@ -230,7 +232,11 @@ const getDownloadUrl = (arch: string, binary: "ffmpeg" | "ytDlp"): string => {
   return url;
 };
 
-const downloadFFmpeg = async (tempDir: string, logger: TDownloadLogger) => {
+const downloadFFmpeg = async (
+  tempDir: string,
+  logger: TDownloadLogger,
+  signal: AbortSignal,
+) => {
   const arch = getPlatformArch();
   const url = getDownloadUrl(arch, "ffmpeg");
   const binaryName = getFfmpegBinaryName();
@@ -245,7 +251,7 @@ const downloadFFmpeg = async (tempDir: string, logger: TDownloadLogger) => {
   const extractPath = path.join(tempDir, "extract");
 
   await ensureBinaryTargetPath(binaryPath, logger);
-  await downloadFile(url, archivePath, logger);
+  await downloadFile(url, archivePath, logger, signal);
   await extractArchive(archivePath, extractPath, logger);
 
   const extractedBinaryPath =
@@ -263,7 +269,11 @@ const downloadFFmpeg = async (tempDir: string, logger: TDownloadLogger) => {
   logger.log(`FFmpeg downloaded successfully to ${binaryPath}`);
 };
 
-const downloadYtDlp = async (tempDir: string, logger: TDownloadLogger) => {
+const downloadYtDlp = async (
+  tempDir: string,
+  logger: TDownloadLogger,
+  signal: AbortSignal,
+) => {
   const arch = getPlatformArch();
   const url = getDownloadUrl(arch, "ytDlp");
   const binaryPath = getYtDlpBinaryPath();
@@ -273,7 +283,7 @@ const downloadYtDlp = async (tempDir: string, logger: TDownloadLogger) => {
   logger.log(`Downloading yt-dlp for architecture: ${arch} from URL: ${url}`);
 
   await ensureBinaryTargetPath(binaryPath, logger);
-  await downloadFile(url, downloadPath, logger);
+  await downloadFile(url, downloadPath, logger, signal);
   await installBinary(downloadPath, binaryPath);
 
   logger.log(`yt-dlp downloaded successfully to ${binaryPath}`);
@@ -285,7 +295,11 @@ const BINARIES = {
 } satisfies Record<
   TBinaryName,
   {
-    download: (tempDir: string, logger: TDownloadLogger) => Promise<void>;
+    download: (
+      tempDir: string,
+      logger: TDownloadLogger,
+      signal: AbortSignal,
+    ) => Promise<void>;
     getPath: () => string;
   }
 >;
@@ -295,6 +309,7 @@ const inFlightDownloads = new Map<TBinaryName, Promise<void>>();
 const runDownload = async (
   name: TBinaryName,
   logger: TDownloadLogger,
+  signal: AbortSignal,
 ): Promise<void> => {
   const tempDir = path.join(getDownloadDir(), name);
 
@@ -302,7 +317,7 @@ const runDownload = async (
   await ensureDir(tempDir, logger);
 
   try {
-    await BINARIES[name].download(tempDir, logger);
+    await BINARIES[name].download(tempDir, logger, signal);
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -311,12 +326,13 @@ const runDownload = async (
 const downloadBinary = (
   name: TBinaryName,
   logger: TDownloadLogger,
+  signal: AbortSignal,
 ): Promise<void> => {
   const running = inFlightDownloads.get(name);
 
   if (running) return running;
 
-  const task = runDownload(name, logger).finally(() =>
+  const task = runDownload(name, logger, signal).finally(() =>
     inFlightDownloads.delete(name),
   );
 
@@ -331,6 +347,7 @@ const isBinaryDownloading = (name: TBinaryName): boolean =>
 const ensureBinary = async (
   name: TBinaryName,
   logger: TDownloadLogger,
+  signal: AbortSignal,
 ): Promise<void> => {
   const binaryPath = BINARIES[name].getPath();
 
@@ -345,7 +362,7 @@ const ensureBinary = async (
 
   logger.log(`Binary missing at ${binaryPath}, starting download`);
 
-  await downloadBinary(name, logger);
+  await downloadBinary(name, logger, signal);
 };
 
 const areRequiredBinariesPresent = async (): Promise<boolean> => {
@@ -357,12 +374,15 @@ const areRequiredBinariesPresent = async (): Promise<boolean> => {
   return ffmpegExists && ytDlpExists;
 };
 
-const ensureRequiredBinaries = async (logger: TDownloadLogger) => {
+const ensureRequiredBinaries = async (
+  logger: TDownloadLogger,
+  signal: AbortSignal,
+) => {
   logger.log("Ensuring required music binaries are available");
 
   await Promise.all([
-    ensureBinary("ffmpeg", logger),
-    ensureBinary("yt-dlp", logger),
+    ensureBinary("ffmpeg", logger, signal),
+    ensureBinary("yt-dlp", logger, signal),
   ]);
 
   logger.log("Required music binaries are available");

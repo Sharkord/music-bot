@@ -216,6 +216,7 @@ describe("spawnMusicStream", () => {
 
 type TAction = {
   name: string;
+  validate?: (payload: unknown) => unknown;
   executes: (invoker: unknown, payload: unknown) => Promise<unknown>;
 };
 
@@ -224,7 +225,7 @@ type TPush = {
   player: { streamActive: boolean; streamStarting: boolean; currentSong: string | null };
 };
 
-const createContext = () => {
+const createContext = ({ canSkipOthers = true } = {}) => {
   const actions = new Map<string, TAction>();
   const pushes: TPush[] = [];
   const producer = {
@@ -235,7 +236,11 @@ const createContext = () => {
   const ctx = {
     dataPath: "/tmp/opencode/music-bot-test",
     logger: { log: () => {}, error: () => {}, debug: () => {} },
-    push: { toAll: (payload: TPush) => pushes.push(payload) },
+    signal: new AbortController().signal,
+    push: {
+      toVoiceChannel: (_channelId: number, payload: TPush) =>
+        pushes.push(payload),
+    },
     voice: {
       getRouter: () => ({
         on: mock(() => {}),
@@ -255,6 +260,13 @@ const createContext = () => {
       }),
     },
     ui: { enable: () => {} },
+    permissions: {
+      register: () => {},
+      requiresPermission: async () => {
+        if (!canSkipOthers) throw new Error("Missing permission");
+      },
+    },
+    tasks: { register: () => () => {} },
     events: { on: () => {} },
     actions: { register: (action: TAction) => actions.set(action.name, action) },
     commands: { register: () => {} },
@@ -344,5 +356,64 @@ describe("playMusic", () => {
       streamActive: false,
       streamStarting: false,
     });
+  });
+});
+
+const getAction = (actions: Map<string, TAction>, name: string): TAction => {
+  const action = actions.get(name);
+
+  if (!action) throw new Error(`${name} was not registered`);
+
+  return action;
+};
+
+describe("skip-others permission", () => {
+  test("only the owner can stop a track without the permission", async () => {
+    const { actions, ctx } = createContext({ canSkipOthers: false });
+
+    await server.onLoad(ctx as never);
+
+    metadataImpl = async () => ({ title: "Song" });
+    pipeImpl = async () => createFakeProcess();
+
+    await getAction(actions, "playMusic").executes(
+      { currentVoiceChannelId: 57, userId: 7 },
+      { query: "https://youtu.be/abc" },
+    );
+
+    const stop = getAction(actions, "stopMusic");
+
+    await expect(
+      stop.executes({ currentVoiceChannelId: 57, userId: 8 }, undefined),
+    ).rejects.toThrow("Missing permission");
+    await expect(
+      stop.executes({ currentVoiceChannelId: 57, userId: 7 }, undefined),
+    ).resolves.toMatchObject({ message: "Stopped music." });
+  });
+});
+
+describe("validate", () => {
+  test("rejects malformed payloads and passes good ones through", async () => {
+    const { actions, ctx } = createContext();
+
+    await server.onLoad(ctx as never);
+
+    const validate = (name: string) => {
+      const fn = getAction(actions, name).validate;
+
+      if (!fn) throw new Error(`${name} has no validate`);
+
+      return fn;
+    };
+
+    expect(() => validate("setVolume")({ volume: "loud" })).toThrow();
+    expect(() => validate("setVolume")({ volume: Infinity })).toThrow();
+    expect(validate("setVolume")({ volume: 40, extra: 1 })).toEqual({
+      volume: 40,
+    });
+    expect(() => validate("removeQueueItem")({ position: 0 })).toThrow();
+    expect(() => validate("jumpToQueueItem")({ position: 1.5 })).toThrow();
+    expect(() => validate("playMusic")(null)).toThrow();
+    expect(validate("playMusic")({ query: "song" })).toEqual({ query: "song" });
   });
 });

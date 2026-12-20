@@ -10,6 +10,9 @@ const callAction = createCallAction<TSharkord>();
 const useCurrentVoiceChannelId = () =>
   useStoreSelector((state: TPluginStoreState) => state.currentVoiceChannelId);
 
+const useOwnUserId = () =>
+  useStoreSelector((state: TPluginStoreState) => state.ownUserId);
+
 const useUserName = (userId: number | null): string | undefined => {
   const users = useStoreSelector((state: TPluginStoreState) => state.users);
 
@@ -18,4 +21,4 @@ const useUserName = (userId: number | null): string | undefined => {
   return users.find((user) => user.id === userId)?.name;
 };
 
-export { callAction, useCurrentVoiceChannelId, useUserName };
+export { callAction, useCurrentVoiceChannelId, useOwnUserId, useUserName };

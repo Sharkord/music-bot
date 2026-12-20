@@ -1,7 +1,11 @@
-import { useCanUseAction, usePush } from "@sharkord/plugin-sdk/client";
+import {
+  useCanUseAction,
+  usePermission,
+  usePush,
+} from "@sharkord/plugin-sdk/client";
 import { useCallback, useEffect, useState } from "react";
 import type { PlayerStateSnapshot, TSharkord } from "../contract";
-import { callAction, useCurrentVoiceChannelId } from "./store";
+import { callAction, useCurrentVoiceChannelId, useOwnUserId } from "./store";
 
 const EMPTY_PLAYER_STATE: PlayerStateSnapshot = {
   currentSong: null,
@@ -56,16 +60,24 @@ const useElapsedSeconds = (player: PlayerStateSnapshot): number | null => {
 
 const usePlayer = () => {
   const currentVoiceChannelId = useCurrentVoiceChannelId();
+  const ownUserId = useOwnUserId();
+  const canSkipOthers = usePermission("skip-others");
+  const [player, setPlayer] = useState(EMPTY_PLAYER_STATE);
+  // mirrors the server's ownership check: your own tracks are always fair game
+  const canTouch = (ownerUserId: number | null) =>
+    ownerUserId === null || ownerUserId === ownUserId || canSkipOthers;
+  const canTouchCurrent =
+    !player.streamActive || canTouch(player.currentInvokerUserId);
+  const canRemove = useCanUseAction<TSharkord>("removeQueueItem");
   // the server checks again on every call; this only keeps the UI honest
   const can = {
     play: useCanUseAction<TSharkord>("playMusic"),
-    skip: useCanUseAction<TSharkord>("nextMusic"),
-    stop: useCanUseAction<TSharkord>("stopMusic"),
+    skip: useCanUseAction<TSharkord>("nextMusic") && canTouchCurrent,
+    stop: useCanUseAction<TSharkord>("stopMusic") && canTouchCurrent,
     volume: useCanUseAction<TSharkord>("setVolume"),
-    jump: useCanUseAction<TSharkord>("jumpToQueueItem"),
-    remove: useCanUseAction<TSharkord>("removeQueueItem"),
+    jump: useCanUseAction<TSharkord>("jumpToQueueItem") && canTouchCurrent,
+    remove: (ownerUserId: number) => canRemove && canTouch(ownerUserId),
   };
-  const [player, setPlayer] = useState(EMPTY_PLAYER_STATE);
   const [error, setError] = useState("");
   const [isBusy, setIsBusy] = useState(false);
 

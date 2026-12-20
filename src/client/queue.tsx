@@ -60,7 +60,7 @@ type QueueProps = {
   queue: PlayerQueueEntry[];
   isBusy: boolean;
   canJump: boolean;
-  canRemove: boolean;
+  canRemove: (ownerUserId: number) => boolean;
   onJump: (position: number) => void;
   onRemove: (position: number) => void;
 };
@@ -88,7 +88,7 @@ const Queue = ({
           item={item}
           isBusy={isBusy}
           canJump={canJump}
-          canRemove={canRemove}
+          canRemove={canRemove(item.invokerUserId)}
           onJump={onJump}
           onRemove={onRemove}
         />

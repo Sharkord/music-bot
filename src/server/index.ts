@@ -40,7 +40,10 @@ let binariesReady = false;
 let binariesInitError: Error | null = null;
 
 const publishPlayerState = (ctx: TCleanupContext, channelId: number): void => {
-  ctx.push?.toAll({ channelId, player: getPlayerStateSnapshot(channelId) });
+  ctx.push?.toVoiceChannel(channelId, {
+    channelId,
+    player: getPlayerStateSnapshot(channelId),
+  });
 };
 
 const cleanupChannel = (ctx: TCleanupContext, channelId: number): void => {
@@ -93,7 +96,7 @@ const startBinaryBootstrap = (ctx: TMusicContext): void => {
   binariesReady = false;
   binariesInitError = null;
 
-  ensureRequiredBinaries(ctx.logger)
+  ensureRequiredBinaries(ctx.logger, ctx.signal)
     .then(() => {
       binariesReady = true;
       ctx.logger.log("Required music binaries are ready");
@@ -130,6 +133,56 @@ const requireVoiceChannelId = (
   }
 
   return channelId;
+};
+
+const isString = (value: unknown): value is string => typeof value === "string";
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+const isPosition = (value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) > 0;
+
+// shape checks only: the client always sends the right shape, so a failure here
+// is a crafted call and the host's generic "invalid input" answer is enough
+const payloadField =
+  <K extends string, T>(key: K, isValid: (value: unknown) => value is T) =>
+  (payload: unknown): Record<K, T> => {
+    const value = (payload as Record<string, unknown> | null)?.[key];
+
+    if (!isValid(value)) throw new Error(`Invalid ${key}`);
+
+    return { [key]: value } as Record<K, T>;
+  };
+
+const SKIP_OTHERS_PERMISSION = "skip-others";
+
+// interrupting or dropping your own track is always fine; someone else's
+// needs the plugin permission
+const assertCanTouchTrack = async (
+  ctx: TMusicContext,
+  invokerUserId: number,
+  ownerUserId: number | null | undefined,
+): Promise<void> => {
+  if (ownerUserId == null || ownerUserId === invokerUserId) return;
+
+  await ctx.permissions.requiresPermission(
+    invokerUserId,
+    SKIP_OTHERS_PERMISSION,
+  );
+};
+
+const updateBinary = async (
+  ctx: TMusicContext,
+  binary: TBinaryName,
+): Promise<void> => {
+  await downloadBinary(binary, ctx.logger, ctx.signal);
+
+  ctx.logger.log(`Updated ${binary} to the latest build`);
+
+  // a manual download is also how you recover from a failed bootstrap
+  binariesInitError = null;
+  binariesReady = await areRequiredBinariesPresent();
 };
 
 const normalizePlayableSource = (query: string): string => {
@@ -319,6 +372,18 @@ const onLoad = async (ctx: TMusicContext) => {
   // narrow this further per role in the plugin's permissions
   ctx.ui.enable({ [PluginSlot.TOPBAR_RIGHT]: Permission.JOIN_VOICE_CHANNELS });
 
+  // JOIN_VOICE_CHANNELS always applies on top; owners narrow this one per role
+  ctx.permissions.register([
+    { key: "control", name: "Control playback", defaultAccess: "everyone" },
+    {
+      key: SKIP_OTHERS_PERMISSION,
+      name: "Skip or remove other people's tracks",
+      description:
+        "Stop, skip, jump past or remove a track someone else queued. Everyone can always do this to their own tracks.",
+      defaultAccess: "everyone",
+    },
+  ]);
+
   const settings = await ctx.settings.register([
     {
       key: "bitrate",
@@ -362,7 +427,9 @@ const onLoad = async (ctx: TMusicContext) => {
   ctx.actions.register({
     name: "playMusic",
     description: "Plays a track, or queues it when something is already on",
-    requires: Permission.JOIN_VOICE_CHANNELS,
+    requiresPermission: "control",
+    requiresNativePermission: Permission.JOIN_VOICE_CHANNELS,
+    validate: payloadField("query", isString),
     executes: async (invoker, payload) => {
       await assertStreamingBinariesReady();
 
@@ -398,12 +465,21 @@ const onLoad = async (ctx: TMusicContext) => {
   ctx.actions.register({
     name: "removeQueueItem",
     description: "Removes one track from the queue",
-    requires: Permission.JOIN_VOICE_CHANNELS,
+    requiresPermission: "control",
+    requiresNativePermission: Permission.JOIN_VOICE_CHANNELS,
+    validate: payloadField("position", isPosition),
     executes: async (invoker, payload) => {
       const channelId = requireVoiceChannelId(
         invoker.currentVoiceChannelId,
         "You must be in a voice channel to edit the queue.",
       );
+
+      await assertCanTouchTrack(
+        ctx,
+        invoker.userId,
+        getExistingState(channelId)?.queue[payload.position - 1]?.invokerUserId,
+      );
+
       const removedItem = removeQueueItem(channelId, payload.position);
 
       if (!removedItem) {
@@ -421,7 +497,8 @@ const onLoad = async (ctx: TMusicContext) => {
   ctx.actions.register({
     name: "nextMusic",
     description: "Skips to the next queued track",
-    requires: Permission.JOIN_VOICE_CHANNELS,
+    requiresPermission: "control",
+    requiresNativePermission: Permission.JOIN_VOICE_CHANNELS,
     executes: async (invoker) => {
       await assertStreamingBinariesReady();
 
@@ -445,6 +522,8 @@ const onLoad = async (ctx: TMusicContext) => {
         return buildActionResult(ctx, message, channelId);
       }
 
+      await assertCanTouchTrack(ctx, invoker.userId, state.currentInvokerUserId);
+
       // the ffmpeg exit handler picks the next track up
       state.endAction = "next";
       cleanupChannel(ctx, channelId);
@@ -456,7 +535,9 @@ const onLoad = async (ctx: TMusicContext) => {
   ctx.actions.register({
     name: "jumpToQueueItem",
     description: "Plays a queued track right away",
-    requires: Permission.JOIN_VOICE_CHANNELS,
+    requiresPermission: "control",
+    requiresNativePermission: Permission.JOIN_VOICE_CHANNELS,
+    validate: payloadField("position", isPosition),
     executes: async (invoker, payload) => {
       await assertStreamingBinariesReady();
 
@@ -465,6 +546,15 @@ const onLoad = async (ctx: TMusicContext) => {
         "You must be in a voice channel to control the queue.",
       );
       const state = getState(channelId);
+
+      if (state.streamActive) {
+        await assertCanTouchTrack(
+          ctx,
+          invoker.userId,
+          state.currentInvokerUserId,
+        );
+      }
+
       const selectedItem = removeQueueItem(channelId, payload.position);
 
       if (!selectedItem) {
@@ -498,16 +588,14 @@ const onLoad = async (ctx: TMusicContext) => {
   ctx.actions.register({
     name: "setVolume",
     description: "Sets the channel's master volume, used by the next track",
-    requires: Permission.JOIN_VOICE_CHANNELS,
+    requiresPermission: "control",
+    requiresNativePermission: Permission.JOIN_VOICE_CHANNELS,
+    validate: payloadField("volume", isFiniteNumber),
     executes: async (invoker, payload) => {
       const channelId = requireVoiceChannelId(
         invoker.currentVoiceChannelId,
         "You must be in a voice channel to change the volume.",
       );
-
-      if (!Number.isFinite(payload.volume)) {
-        throw new Error("Volume must be a number between 0 and 100.");
-      }
 
       const volume = Math.min(100, Math.max(0, Math.round(payload.volume)));
 
@@ -526,13 +614,16 @@ const onLoad = async (ctx: TMusicContext) => {
   ctx.actions.register({
     name: "stopMusic",
     description: "Stops playback and clears the channel's playback state",
-    requires: Permission.JOIN_VOICE_CHANNELS,
+    requiresPermission: "control",
+    requiresNativePermission: Permission.JOIN_VOICE_CHANNELS,
     executes: async (invoker) => {
       const channelId = requireVoiceChannelId(
         invoker.currentVoiceChannelId,
         "You must be in a voice channel to stop music.",
       );
       const state = getExistingState(channelId);
+
+      await assertCanTouchTrack(ctx, invoker.userId, state?.currentInvokerUserId);
 
       if (state) {
         state.endAction = "stop";
@@ -552,21 +643,13 @@ const onLoad = async (ctx: TMusicContext) => {
     ctx.commands.register({
       name,
       description: `Downloads the latest ${binary} build`,
-      requires: Permission.MANAGE_PLUGINS,
+      requiresNativePermission: Permission.MANAGE_PLUGINS,
       executes: async () => {
         if (isBinaryDownloading(binary)) {
           return `${binary} is already downloading. Follow it in the plugin logs.`;
         }
 
-        downloadBinary(binary, ctx.logger)
-          .then(async () => {
-            ctx.logger.log(`Updated ${binary} to the latest build`);
-
-            // a manual download is also how you recover from a failed bootstrap
-            binariesInitError = null;
-            binariesReady = await areRequiredBinariesPresent();
-          })
-          .catch((err: unknown) =>
+        updateBinary(ctx, binary).catch((err: unknown) =>
             ctx.logger.error(`Failed to update ${binary}`, err),
           );
 
@@ -576,6 +659,17 @@ const onLoad = async (ctx: TMusicContext) => {
 
   registerUpdateCommand("update-ffmpeg", "ffmpeg");
   registerUpdateCommand("update-yt-dlp", "yt-dlp");
+
+  // YouTube breaks extractors often and the nightly build usually has the fix
+  // within a day, so keep pulling it rather than waiting for someone to notice
+  ctx.tasks.register({
+    name: "update-yt-dlp",
+    cron: "0 5 * * 0",
+    executes: () =>
+      updateBinary(ctx, "yt-dlp").catch((err: unknown) =>
+        ctx.logger.error("Scheduled yt-dlp update failed", err),
+      ),
+  });
 };
 
 const onUnload = (ctx: UnloadPluginContext) => {
