@@ -62,6 +62,8 @@ download leaves the working one untouched and playback is not interrupted.
 ## Settings
 
 - **Bitrate** — the audio bitrate for the stream (default `128k`).
+  Enter `320k` or `320000` for 320 kbps. Above 192 kbps the bot uses
+  constant bitrate Opus to keep each audio frame within the RTP packet limit.
 - **Proxy URL** — optional proxy for YouTube requests.
 
 ## Screenshots

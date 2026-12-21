@@ -35,6 +35,24 @@ type TMusicOptions = {
 };
 
 const FORCE_KILL_TIMEOUT_MS = 1500;
+const RTP_PACKET_SIZE = 1200;
+const RTP_PAYLOAD_SIZE = RTP_PACKET_SIZE - 12; // fixed RTP header
+
+// FFmpeg sends each Opus packet in a single RTP packet. A VBR peak at
+// 256k or 320k can exceed the payload limit and stop playback entirely.
+const opusPacketArgs = (bitrate: string): string[] => {
+  const bps = bitrate.endsWith("k")
+    ? parseFloat(bitrate) * 1000
+    : Number(bitrate);
+
+  if (bps <= 192000) return [];
+
+  // At 320k a 20 ms CBR frame is 800 bytes. Shorten it only when needed.
+  const bytesPerFrame = (bps * 0.02) / 8;
+  const duration = bytesPerFrame > RTP_PAYLOAD_SIZE ? "10" : "20";
+
+  return ["-vbr", "off", "-frame_duration", duration];
+};
 
 const readLines = async (
   stream: ReadableStream<Uint8Array>,
@@ -181,25 +199,12 @@ const spawnMusicStream = async (
 
   const volumeLevel = Math.min(100, Math.max(0, options.volume ?? 100)) / 100;
 
-  const normalizeBitrate = (bitrate?: string): string => {
-    if (!bitrate) return "192k";
-    const trimmed = bitrate.trim();
+  const requested = options.bitrate?.trim().toLowerCase() ?? "";
+  const valid = /^(?:\d+|\d+(?:\.\d+)?k)$/.test(requested);
+  const audioBitrate = valid ? requested : "192k";
 
-    if (!trimmed) return "192k";
-
-    if (/^\d+(?:\.\d+)?k$/i.test(trimmed)) return trimmed.toLowerCase();
-    if (/^\d+$/.test(trimmed)) return trimmed;
-
-    return "192k";
-  };
-
-  const audioBitrate = normalizeBitrate(options.bitrate);
-
-  if (audioBitrate === "192k" && options.bitrate) {
-    options.log(
-      "Invalid bitrate setting, using default 192k:",
-      options.bitrate,
-    );
+  if (!valid && options.bitrate) {
+    options.log("Invalid bitrate setting, using default 192k:", options.bitrate);
   }
 
   options.debug("Using audio bitrate:", audioBitrate);
@@ -230,6 +235,7 @@ const spawnMusicStream = async (
     audioBitrate,
     "-application",
     "audio",
+    ...opusPacketArgs(audioBitrate),
 
     "-payload_type",
     String(options.audioPayloadType),
@@ -237,7 +243,7 @@ const spawnMusicStream = async (
     String(options.audioSsrc),
     "-f",
     "rtp",
-    `rtp://${options.rtpHost}:${options.audioRtpPort}?pkt_size=1200`,
+    `rtp://${options.rtpHost}:${options.audioRtpPort}?pkt_size=${RTP_PACKET_SIZE}`,
   ];
 
   options.debug("Starting music stream with FFmpeg...");

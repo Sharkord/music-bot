@@ -132,6 +132,42 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("spawnMusicStream", () => {
+  test.each([
+    ["256k", "256k", "20"],
+    ["320k", "320k", "20"],
+    [" 320K ", "320k", "20"],
+    ["320000", "320000", "20"],
+    ["192.5k", "192.5k", "20"],
+    ["475200", "475200", "20"],
+    ["480k", "480k", "10"],
+    ["512k", "512k", "10"],
+  ])("keeps Opus frames within the RTP payload at %s", async (bitrate, rate, ms) => {
+    await spawnMusicStream({ ...baseOptions("https://example.com/song"), bitrate });
+
+    const { cmd } = spawnedCommands[0] as { cmd: string[] };
+    const value = (flag: string) => cmd[cmd.indexOf(flag) + 1];
+
+    expect(value("-b:a")).toBe(rate);
+    expect(value("-vbr")).toBe("off");
+    expect(value("-frame_duration")).toBe(ms);
+    expect(cmd.at(-1)).toBe("rtp://127.0.0.1:4000?pkt_size=1200");
+  });
+
+  test.each([
+    ["128k", "128k"],
+    ["192k", "192k"],
+    ["192000", "192000"],
+    ["invalid", "192k"],
+  ])("keeps the default Opus VBR mode for %s", async (bitrate, rate) => {
+    await spawnMusicStream({ ...baseOptions("https://example.com/song"), bitrate });
+
+    const { cmd } = spawnedCommands[0] as { cmd: string[] };
+
+    expect(cmd[cmd.indexOf("-b:a") + 1]).toBe(rate);
+    expect(cmd).not.toContain("-vbr");
+    expect(cmd).not.toContain("-frame_duration");
+  });
+
   test("starts the audio pipe without waiting for the metadata", async () => {
     const metadata = deferred<TMetadata>();
     const pipe = deferred<TFakeProcess>();
